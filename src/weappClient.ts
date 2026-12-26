@@ -11,6 +11,7 @@ import {
   type ConnectionOverrides,
   type WeappConnectionConfig,
 } from "./config.js";
+import { findLaunchPort, launchDevTools } from "./launch.js";
 
 type ToolLogger = {
   debug: (message: string, data?: SerializableValue) => void;
@@ -35,7 +36,7 @@ export class WeappAutomatorManager {
   private miniProgram?: MiniProgramInstance;
   private config?: WeappConnectionConfig;
   private consoleLogs: ConsoleLogEntry[] = [];
-  private maxLogs = 1000; // 最多保存1000条日志
+  private readonly maxLogs = 1000;
   private pendingProjects: { path: string; name: string }[] = [];
   
   private static readonly CONFIG_FILE = path.join(
@@ -242,57 +243,20 @@ export class WeappAutomatorManager {
       });
       try {
         if (config.mode === "connect") {
-          let needNewConnection = true;
-          
-          if (config.autoLaunch) {
-            const isPortOpen = await this.isPortInUse(this.getConfiguredPort(config));
-            
-            if (isPortOpen) {
-              log.info("DevTools is already running, connecting directly...");
-              
-              const isAlive = await this.isConnectionAlive();
-              const canReuse = this.miniProgram && this.config && isSameConfig(this.config, config) && isAlive;
-              
-              if (canReuse) {
-                log.info("Reusing existing connection");
-                needNewConnection = false;
-              }
-            } else {
-              log.info("DevTools not detected, auto launching...");
-
-              let projectPath = config.projectPath || process.cwd();
-              const isValidProject = await this.isValidWeappProject(projectPath);
-
-              if (!isValidProject) {
-                projectPath = "";
-                log.info("Current directory is not a valid weapp project, will open project selector...");
-              }
-
-              const resolvedConfig = {
-                ...config,
-                projectPath: projectPath || undefined,
-              };
-              await this.launchDevTools(resolvedConfig, log);
-
-              const launchTimeout = config.launchTimeout ?? 45000;
-              const port = this.getConfiguredPort(config);
-              log.info(`Polling port ${port} for DevTools readiness (up to ${launchTimeout}ms)...`);
-              const portReady = await this.waitForPort(port, launchTimeout);
-              if (portReady) {
-                log.info(`Port ${port} opened, proceeding to connect`);
-              } else {
-                log.warn(`Port ${port} did not open within ${launchTimeout}ms, attempting connect anyway`);
-              }
+          const port = this.getConfiguredPort(config);
+          if (config.autoLaunch && !(await this.isPortInUse(port))) {
+            if (!config.projectPath || !(await this.isValidWeappProject(config.projectPath))) {
+              throw new ConfigError("Auto-launch requires a Mini Program directory with a valid project.config.json.");
+            }
+            await launchDevTools(config, port);
+            const launchTimeout = config.launchTimeout ?? 45000;
+            if (!(await this.waitForPort(port, launchTimeout))) {
+              log.warn("DevTools port is not ready. Retrying the connection.");
             }
           }
-
-          if (needNewConnection) {
-            const timeoutMs = config.connectTimeout ?? 45000;
-            log.info(`Connecting with polling (up to ${timeoutMs}ms)...`);
-            this.miniProgram = await this.connectWithPolling(config, timeoutMs, log);
-          }
+          this.miniProgram = await this.connectWithPolling(config, config.connectTimeout ?? 45000, log);
         } else {
-          this.miniProgram = await this.connect(config);
+          this.miniProgram = await this.launch(config, log);
         }
         this.config = config;
         if (!this.miniProgram) {
@@ -302,6 +266,9 @@ export class WeappAutomatorManager {
       } catch (error) {
         this.miniProgram = undefined;
         this.config = undefined;
+        if (error instanceof ConfigError) {
+          throw new UserError(this.withRecoveryTag("INVALID_CONNECTION_CONFIG", error.message));
+        }
         const message = error instanceof Error ? error.message : String(error);
         throw new UserError(
           this.withRecoveryTag(
@@ -358,7 +325,7 @@ export class WeappAutomatorManager {
       if (this.config?.mode === "launch") {
         await this.miniProgram.close();
       } else {
-        this.miniProgram.disconnect();
+        await this.miniProgram.disconnect();
       }
       log?.debug("Closed WeChat DevTools automation session");
     } catch (error) {
@@ -478,66 +445,42 @@ export class WeappAutomatorManager {
     }
   }
 
-  private async connect(
-    config: WeappConnectionConfig
+  private async launch(
+    config: WeappConnectionConfig,
+    log: ToolLogger
   ): Promise<MiniProgramInstance> {
-    if (config.mode === "connect") {
-      if (config.autoLaunch) {
-        const log = {
-          debug: (msg: string) => console.debug("[autoLaunch]", msg),
-          info: (msg: string) => console.info("[autoLaunch]", msg),
-          warn: (msg: string) => console.warn("[autoLaunch]", msg),
-          error: (msg: string) => console.error("[autoLaunch]", msg),
-        };
-
-        // 先检测端口是否有服务，避免重复启动
-        const isPortOpen = await this.isPortInUse(config.port ?? 9420);
-        
-        if (isPortOpen) {
-          log.info("DevTools is already running, connecting directly...");
-        } else {
-          log.info("DevTools not detected, auto launching...");
-          
-          // 解析项目路径：如果配置有就用配置的，否则用 cwd
-          let projectPath = config.projectPath || process.cwd();
-          
-          // 检查是否是有效的小程序项目目录
-          const isValidProject = await this.isValidWeappProject(projectPath);
-          
-          if (!isValidProject) {
-            // 如果不是有效项目目录，projectPath 设为 undefined
-            // 这样 CLI 会打开项目选择器让用户选择
-            projectPath = "";
-            log.info("Current directory is not a valid weapp project, will open project selector...");
-          }
-          
-          const resolvedConfig = {
-            ...config,
-            projectPath: projectPath || undefined,
-          };
-          await this.launchDevTools(resolvedConfig, log);
-          
-          const launchTimeout = config.launchTimeout ?? 30000;
-          log.info(`Waiting ${launchTimeout}ms for DevTools to be ready...`);
-          await new Promise(resolve => setTimeout(resolve, launchTimeout));
-        }
-        
-        log.info(`Connecting to websocket: ${config.wsEndpoint}`);
-      }
-      return automator.connect({ wsEndpoint: config.wsEndpoint! });
+    const projectPath = path.resolve(config.projectPath!);
+    if (process.platform === "win32") {
+      // Node requires an explicit command interpreter for the Windows CLI batch file.
+      await fs.promises.access(projectPath);
+      const port = await findLaunchPort(config.port);
+      await launchDevTools({ ...config, projectPath }, port);
+      return this.connectWithPolling(
+        { ...config, wsEndpoint: "ws://127.0.0.1:" + port },
+        config.timeout ?? 30000,
+        log
+      );
     }
 
-    return automator.launch({
-      cliPath: config.cliPath,
-      projectPath: config.projectPath!,
-      timeout: config.timeout,
-      port: config.port,
-      account: config.account,
-      ticket: config.ticket,
-      trustProject: config.trustProject,
-      args: config.args,
-      cwd: config.cwd,
-    });
+    try {
+      return await automator.launch({
+        cliPath: config.cliPath,
+        projectPath,
+        timeout: config.timeout,
+        port: config.port,
+        account: config.account,
+        ticket: config.ticket,
+        trustProject: config.trustProject,
+        args: config.args,
+        cwd: config.cwd,
+      });
+    } catch (error) {
+      // The SDK may append CLI output containing private launch settings.
+      if (error instanceof Error && error.message.includes("\ncli output:")) {
+        throw new Error(error.message.split("\ncli output:")[0]);
+      }
+      throw error;
+    }
   }
 
   private withRecoveryTag(tag: string, message: string): string {
@@ -604,8 +547,7 @@ export class WeappAutomatorManager {
   }
   
   /**
-   * 从 WeappLocalData/*.json 读取项目（PRD要求的新路径）
-   * 支持 Windows 和 macOS 平台
+   * 从 macOS 和 Windows 的 WeappLocalData 读取项目。
    */
   private async listProjectsFromWeappLocalData(): Promise<{ path: string; name: string }[]> {
     const projects: { path: string; name: string }[] = [];
@@ -704,18 +646,14 @@ export class WeappAutomatorManager {
   }
 
   /**
-   * 获取微信开发者工具的最近项目列表
-   * 优先从 WeappLocalData/*.json 读取（PRD要求）
-   * Fallback 到原有扫描逻辑
+   * 优先读取 WeappLocalData，缺少项目记录时查找本地配置和常用目录。
    */
   async listRecentProjects(): Promise<{ path: string; name: string }[]> {
-    // 1. 尝试从 WeappLocalData 读取
     const weappLocalDataProjects = await this.listProjectsFromWeappLocalData();
     if (weappLocalDataProjects.length > 0) {
       return weappLocalDataProjects.slice(0, 10);
     }
     
-    // 2. Fallback 到原有逻辑
     const projects: { path: string; name: string }[] = [];
     const startTime = Date.now();
     const SCAN_TIMEOUT_MS = 5000;
@@ -760,7 +698,6 @@ export class WeappAutomatorManager {
     try {
       const exists = await fs.promises.access(userDataPath).then(() => true).catch(() => false);
       if (!exists) {
-        // 尝试 fallback 方式
         userDataDir = userDataPath;
       } else {
         const entries = await fs.promises.readdir(userDataPath, { withFileTypes: true });
@@ -856,7 +793,6 @@ export class WeappAutomatorManager {
     projects: { path: string; name: string }[],
     defaultProject?: string | null
   ): string {
-    // Case 1: 只有一个项目
     if (projects.length === 1) {
       return `[ONLY_ONE_PROJECT]
 检测到您的小程序项目列表只有一个：
@@ -870,7 +806,6 @@ B. 重新选择其他项目
 C. 输入新项目路径`;
     }
 
-    // Case 2: 有默认项目配置
     if (defaultProject) {
       return `[DEFAULT_PROJECT_CONFIGURED]
 您已配置默认项目：
@@ -883,7 +818,6 @@ B. 重新选择项目（从列表选）
 C. 输入新项目路径`;
     }
 
-    // Case 3: 多个项目需要选择
     if (projects.length > 1) {
       const projectList = projects.map((p, i) => `${i + 1}|${p.name}|${p.path}`).join("\n");
       return `[SELECTION_REQUIRED]
@@ -894,7 +828,6 @@ ${projectList}
 请输入编号（如：1）或项目完整路径：`;
     }
 
-    // Case 4: 空列表
     return `[PROJECT_LIST_EMPTY]
 未检测到小程序项目。
 
@@ -906,95 +839,6 @@ ${projectList}
 A. 我已打开开发者工具（重新检测）
 B. 帮我打开开发者工具
 C. 直接输入项目路径`;
-  }
-
-  private getDefaultCliPath(): string | undefined {
-    if (process.platform === 'darwin') {
-      return '/Applications/wechatwebdevtools.app/Contents/MacOS/cli';
-    } else if (process.platform === 'win32') {
-      return 'C:\\Program Files (x86)\\Tencent\\微信web开发者工具\\cli.bat';
-    }
-    return undefined;
-  }
-
-  private async launchDevTools(config: WeappConnectionConfig, log: { info: (msg: string) => void; warn: (msg: string) => void }): Promise<void> {
-    // 使用配置的 cliPath 或平台默认路径
-    const cliPath = config.cliPath || this.getDefaultCliPath();
-    if (!cliPath) {
-      throw new Error("cliPath not configured and no default path for this platform, cannot auto launch DevTools");
-    }
-    if (!config.projectPath) {
-      throw new Error("projectPath not configured, cannot auto launch DevTools");
-    }
-
-    // 验证 CLI 路径是否存在且可执行
-    try {
-      await fs.promises.access(cliPath, fs.constants.X_OK);
-    } catch {
-      throw new Error(`CLI path not found or not executable: ${cliPath}`);
-    }
-
-    const { spawn } = await import("child_process");
-    
-    // Windows 上执行 bat 文件需要用 cmd /c
-    const isWindows = process.platform === "win32";
-    const isMac = process.platform === "darwin";
-    // auto 命令使用 --auto-port 指定自动化端口
-    const autoArgs = [
-      "auto",
-      "--project", config.projectPath,
-      "--auto-port", String(config.port ?? 9420),
-    ];
-    
-    if (config.account) {
-      autoArgs.push("--auto-account", config.account);
-    }
-    if (config.ticket) {
-      autoArgs.push("--ticket", config.ticket);
-    }
-    if (config.trustProject) {
-      autoArgs.push("--trust-project");
-    }
-    if (config.args) {
-      autoArgs.push(...config.args);
-    }
-    
-    // 根据平台选择执行方式
-    let command: string;
-    let commandArgs: string[];
-    
-    if (isWindows) {
-      // Windows: 使用 cmd /c 执行 bat 文件
-      command = "cmd.exe";
-      commandArgs = ["/c", cliPath, ...autoArgs];
-    } else if (isMac) {
-      command = cliPath;
-      commandArgs = autoArgs;
-    } else {
-      // 其他 POSIX 系统: 直接执行 CLI
-      command = cliPath;
-      commandArgs = autoArgs;
-    }
-    
-    const logCommand = `${cliPath} ${autoArgs.join(" ")}`;
-    log.info(`Launching: ${logCommand}`);
-    
-    const proc = spawn(command, commandArgs, {
-      cwd: config.cwd,
-      detached: true,
-      stdio: "pipe",
-      shell: false,
-      windowsHide: true,
-    });
-    
-    // 监听错误事件以便调试
-    proc.on("error", (err) => {
-      log.warn(`Failed to launch DevTools: ${err.message}`);
-    });
-    
-    proc.unref();
-    
-    log.info(`DevTools launched with PID: ${proc.pid}`);
   }
 
   private attachLogging(miniProgram: MiniProgramInstance, log: ToolLogger) {

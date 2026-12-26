@@ -41,7 +41,7 @@ const screenshotParameters = connectionContainerSchema.extend({
 
 const callWxMethodParameters = connectionContainerSchema.extend({
   method: z.string().trim().min(1),
-  args: z.array(z.unknown()).optional(),
+  args: z.array(z.json()).optional(),
 });
 
 const requestMockRuleSchema = z.object({
@@ -49,8 +49,8 @@ const requestMockRuleSchema = z.object({
   match: z.enum(["contains", "exact", "regex"]).optional().default("contains"),
   method: z.string().trim().min(1).optional(),
   statusCode: z.coerce.number().int().min(100).max(599).optional().default(200),
-  data: z.unknown().optional(),
-  header: z.record(z.string(), z.unknown()).optional(),
+  data: z.json().optional(),
+  header: z.record(z.string(), z.json()).optional(),
   cookies: z.array(z.string()).optional(),
   delayMs: z.coerce.number().int().nonnegative().optional().default(0),
 });

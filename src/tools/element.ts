@@ -25,14 +25,14 @@ const tapElementParameters = connectionContainerSchema.extend({
 const inputTextParameters = connectionContainerSchema.extend({
   selector: z.string().trim().min(1),
   innerSelector: z.string().trim().min(1).optional(),
-  value: z.union([z.string(), z.coerce.number()]),
+  value: z.union([z.string().describe("需要保留前导零时使用字符串。"), z.number()]),
 });
 
 const callElementMethodParameters = connectionContainerSchema.extend({
   selector: z.string().trim().min(1),
   innerSelector: z.string().trim().min(1).optional(),
   method: z.string().trim().min(1),
-  args: z.array(z.unknown()).optional(),
+  args: z.array(z.json()).optional(),
 });
 
 const getElementDataParameters = connectionContainerSchema.extend({
@@ -44,7 +44,7 @@ const getElementDataParameters = connectionContainerSchema.extend({
 const setElementDataParameters = connectionContainerSchema.extend({
   selector: z.string().trim().min(1),
   innerSelector: z.string().trim().min(1).optional(),
-  data: z.record(z.string(), z.unknown()),
+  data: z.record(z.string(), z.json()),
 });
 
 const getInnerElementParameters = connectionContainerSchema.extend({

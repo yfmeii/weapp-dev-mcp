@@ -267,22 +267,6 @@ function isPageLike(value: unknown): value is { path: string; query?: unknown } 
   );
 }
 
-export function createFunctionFromSource(
-  source: string,
-  context: string
-): (...args: unknown[]) => unknown {
-  try {
-    const fn = new Function(`return (${source});`)();
-    if (typeof fn !== "function") {
-      throw new Error("Source did not evaluate to a function.");
-    }
-    return fn as (...args: unknown[]) => unknown;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new UserError(`${context} is invalid: ${message}`);
-  }
-}
-
 export function parseSelectorWithIndex(selector: string): { baseSelector: string; index: number } | null {
   // 匹配 selector[index=N] 语法
   const match = selector.match(/^(.+?)\[index=(\d+)\]$/);

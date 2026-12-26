@@ -20,12 +20,12 @@ const getPageDataParameters = connectionContainerSchema.extend({
 });
 
 const setPageDataParameters = connectionContainerSchema.extend({
-  data: z.record(z.string(), z.unknown()),
+  data: z.record(z.string(), z.json()),
 });
 
 const callPageMethodParameters = connectionContainerSchema.extend({
   method: z.string().trim().min(1),
-  args: z.array(z.unknown()).optional(),
+  args: z.array(z.json()).optional(),
 });
 
 const waitForElementParameters = connectionContainerSchema.extend({
